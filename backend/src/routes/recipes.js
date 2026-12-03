@@ -3,7 +3,7 @@ const multer = require('multer');
 const { query, uuidv4 } = require('../db');
 const { uploadImage, deleteImage, getImageUrl } = require('../minio');
 const ollama = require('../ollama');
-const { extractRecipeText } = require('../recipe-scraper');
+const { extractRecipe } = require('../recipe-scraper');
 
 const router = Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
@@ -365,8 +365,9 @@ router.post('/parse/url', async (req, res) => {
     const html = await response.text();
 
     let text;
+    let steps = [];
     try {
-      text = extractRecipeText(html, parsedUrl.toString());
+      ({ text, steps } = extractRecipe(html, parsedUrl.toString()) ?? {});
     } catch (err) {
       console.error(err);
       text = null;
@@ -377,7 +378,7 @@ router.post('/parse/url', async (req, res) => {
     }
 
     try {
-      const result = await ollama.parseRecipeFromWebpage(text);
+      const result = await ollama.parseRecipeFromWebpage(text, steps);
       res.json(result);
     } catch (err) {
       return res.status(422).json({ error: `Rezept auslesen nicht möglich, weil ${err.message}` });

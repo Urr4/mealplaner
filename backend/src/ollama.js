@@ -16,6 +16,10 @@ const OLLAMA_BASE = () => getSetting('ollama_url', process.env.OLLAMA_URL || 'ht
 const VISION_MODEL = () => getSetting('ollama_vision_model', process.env.OLLAMA_VISION_MODEL || 'qwen2.5vl:7b');
 const TEXT_MODEL = () => getSetting('ollama_text_model', process.env.OLLAMA_TEXT_MODEL || 'llama3.2:3b');
 
+// Ollama's default context is 2048 tokens and silently cuts off the start of
+// longer prompts, which dropped the instructions and left the model guessing.
+const NUM_CTX = Number(process.env.OLLAMA_NUM_CTX) || 8192;
+
 // ── Model status tracking ─────────────────────────────────────────────────────
 
 const modelStatus = {
@@ -227,7 +231,7 @@ Diktierter Text: ${dictatedText}`;
   return parsed;
 }
 
-async function parseRecipeFromWebpage(plainText) {
+async function parseRecipeFromWebpage(plainText, knownSteps = []) {
   const { default: fetch } = await import('node-fetch');
   const prompt = `Du bist ein Koch-Assistent. Dir wird der Inhalt einer Webseite gegeben, die möglicherweise ein Rezept enthält.
 Falls du darin ein echtes Rezept (mit Zutaten UND Zubereitungsschritten) erkennen kannst, antworte NUR mit einem gültigen JSON-Objekt in folgendem Format, ohne zusätzlichen Text:
@@ -238,6 +242,8 @@ Falls du darin ein echtes Rezept (mit Zutaten UND Zubereitungsschritten) erkenne
   "steps": ["Schritt 1", "Schritt 2"]
 }
 Wichtig für "ingredients": "quantity" enthält NUR die Zahl (z.B. "500"), "unit" enthält NUR die Einheit (z.B. "g"). Trenne Zahl und Einheit immer, schreibe niemals beides zusammen in "quantity" (z.B. NICHT "500g"). Beispiel: {"name": "Mehl", "quantity": "500", "unit": "g"}.
+
+Übernimm die Zubereitungsschritte vollständig und in der Reihenfolge der Seite, jeder Schritt ist ein eigener Eintrag in "steps". Lass keinen Schritt weg und erfinde keine.
 
 Falls du KEIN Rezept (oder keine Zutaten/Zubereitungsschritte) im Text erkennen kannst, antworte NUR mit folgendem JSON-Objekt, ohne zusätzlichen Text:
 {"error": "<kurzer, verständlicher Grund auf Deutsch, warum kein Rezept erkannt werden konnte>"}
@@ -252,6 +258,8 @@ ${plainText}`;
       model: TEXT_MODEL(),
       prompt,
       stream: false,
+      format: 'json',
+      options: { num_ctx: NUM_CTX, temperature: 0 },
     }),
     signal: AbortSignal.timeout(90000),
   });
@@ -264,6 +272,9 @@ ${plainText}`;
   const parsed = JSON.parse(jsonMatch[0]);
   if (parsed.error) throw new Error(parsed.error);
   parsed.ingredients = normalizeIngredients(parsed.ingredients);
+  // Steps published by the site are authoritative; the small model tends to
+  // shorten, merge or drop them.
+  if (knownSteps.length) parsed.steps = knownSteps;
   return parsed;
 }
 

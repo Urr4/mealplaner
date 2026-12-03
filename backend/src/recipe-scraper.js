@@ -1,7 +1,7 @@
 const { JSDOM } = require('jsdom');
 const { Readability } = require('@mozilla/readability');
 
-const MAX_TEXT_LENGTH = 8000; // keep prompts small enough for local LLMs
+const MAX_TEXT_LENGTH = 12000; // must fit into the LLM context (see NUM_CTX in ollama.js)
 
 /** Recursively searches a JSON-LD value for an object whose @type includes "Recipe". */
 function findRecipeNode(node) {
@@ -32,17 +32,43 @@ function findRecipeNode(node) {
   return null;
 }
 
+/** Strips HTML tags/entities that some sites leave in their JSON-LD strings. */
+function cleanText(s) {
+  if (!/[<&]/.test(s)) return s.trim();
+  const doc = new JSDOM(`<body>${s.replace(/<\/(p|li|div)>|<br\s*\/?>/gi, '$&\n')}</body>`).window.document;
+  return doc.body.textContent.replace(/[ \t]+/g, ' ').replace(/\n\s*\n+/g, '\n').trim();
+}
+
 /** Normalizes schema.org text-or-object fields (e.g. HowToStep) into a plain string. */
 function toText(value) {
   if (value == null) return '';
-  if (typeof value === 'string') return value;
+  if (typeof value === 'string') return cleanText(value);
   if (Array.isArray(value)) return value.map(toText).filter(Boolean).join(' ');
   if (typeof value === 'object') return toText(value.text || value.name || '');
-  return String(value);
+  return cleanText(String(value));
 }
 
-/** Extracts schema.org Recipe JSON-LD data from HTML and renders it as plain text. */
-function extractStructuredRecipeText(html) {
+/**
+ * Flattens recipeInstructions into single steps. Handles a plain string (split
+ * into lines), HowToStep lists and HowToSection groups. Sections used to be
+ * reduced to their title, which left the real steps out.
+ */
+function toSteps(instructions) {
+  if (instructions == null) return [];
+  if (typeof instructions === 'string') {
+    return cleanText(instructions).split(/\n+/).map(l => l.replace(/^\s*(\d+[.)]|[-•*])\s*/, '').trim()).filter(Boolean);
+  }
+  if (Array.isArray(instructions)) return instructions.flatMap(toSteps);
+  if (typeof instructions === 'object') {
+    if (instructions.itemListElement) return toSteps(instructions.itemListElement);
+    const t = toText(instructions.text || instructions.name || '');
+    return t ? [t] : [];
+  }
+  return [];
+}
+
+/** Extracts schema.org Recipe JSON-LD data from HTML: { text, steps }. */
+function extractStructuredRecipe(html) {
   const dom = new JSDOM(html);
   const scripts = [...dom.window.document.querySelectorAll('script[type="application/ld+json"]')];
 
@@ -64,20 +90,17 @@ function extractStructuredRecipeText(html) {
     const ingredientLines = (Array.isArray(ingredients) ? ingredients : [ingredients])
       .map(toText).filter(Boolean);
 
-    let instructions = recipe.recipeInstructions || [];
-    if (typeof instructions === 'string') instructions = [instructions];
-    const stepLines = (Array.isArray(instructions) ? instructions : [instructions])
-      .map(toText).filter(Boolean);
+    const stepLines = toSteps(recipe.recipeInstructions);
 
     if (!ingredientLines.length && !stepLines.length) continue;
 
     const parts = [];
     if (name) parts.push(`Titel: ${name}`);
-    if (description) parts.push(`Beschreibung: ${description}`);
+    if (description) parts.push(`Beschreibung: ${description.slice(0, 500)}`);
     if (ingredientLines.length) parts.push(`Zutaten:\n${ingredientLines.map(l => `- ${l}`).join('\n')}`);
     if (stepLines.length) parts.push(`Zubereitung:\n${stepLines.map((l, i) => `${i + 1}. ${l}`).join('\n')}`);
 
-    return parts.join('\n\n').slice(0, MAX_TEXT_LENGTH);
+    return { text: parts.join('\n\n').slice(0, MAX_TEXT_LENGTH), steps: stepLines };
   }
 
   return null;
@@ -96,10 +119,15 @@ function extractReadableText(html, url) {
  * Prefers structured schema.org Recipe JSON-LD data; falls back to Readability
  * article-text extraction. Returns null if no usable content could be found.
  */
-function extractRecipeText(html, url) {
-  const structured = extractStructuredRecipeText(html);
+function extractRecipe(html, url) {
+  const structured = extractStructuredRecipe(html);
   if (structured) return structured;
-  return extractReadableText(html, url);
+  const text = extractReadableText(html, url);
+  return text ? { text, steps: [] } : null;
 }
 
-module.exports = { extractRecipeText };
+function extractRecipeText(html, url) {
+  return extractRecipe(html, url)?.text ?? null;
+}
+
+module.exports = { extractRecipeText, extractRecipe };
